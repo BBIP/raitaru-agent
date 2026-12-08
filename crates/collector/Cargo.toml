@@ -1,0 +1,20 @@
+[package]
+name = "raitaru-collector"
+description = "Raitaru Agent의 Linux 수집기(sysinfo, /proc, /sys, NVML, AMD sysfs)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository = "https://github.com/BBIP/raitaru-agent"
+publish.workspace = true
+
+[dependencies]
+raitaru-protocol.workspace = true
+
+# NVML, sysinfo는 Linux에서만 링크한다. macOS에서도 workspace 전체가 빌드·검사되도록 나눈다.
+[target.'cfg(target_os = "linux")'.dependencies]
+sysinfo.workspace = true
+nvml-wrapper.workspace = true
+
+[lints]
+workspace = true

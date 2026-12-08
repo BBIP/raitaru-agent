@@ -1,0 +1,20 @@
+[package]
+name = "raitaru-protocol"
+description = "Raitaru Agent ↔ 서버 데이터 형식(Telemetry v1, 등록 API)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository = "https://github.com/BBIP/raitaru-agent"
+publish.workspace = true
+
+[dependencies]
+chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
