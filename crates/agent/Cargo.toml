@@ -1,0 +1,32 @@
+[package]
+name = "raitaru-agent"
+description = "Linux 서버에 설치하는 Raitaru 모니터링 Agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository = "https://github.com/BBIP/raitaru-agent"
+publish.workspace = true
+
+[[bin]]
+name = "raitaru-agent"
+path = "src/main.rs"
+
+[dependencies]
+raitaru-protocol.workspace = true
+raitaru-collector.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# rustls(aws-lc-rs) + 시스템 인증서. 연결은 Client 하나로 재사용한다.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+
+[dev-dependencies]
+# 테스트·목업 수신기(examples/mock_receiver.rs) 전용.
+axum.workspace = true
+
+[lints]
+workspace = true

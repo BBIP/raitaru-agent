@@ -1,0 +1,140 @@
+# Agent 릴리스. 태그 `agent-v<버전>`(예: agent-v0.1.1)이 이 저장소에 올라오면
+# 이 저장소의 소스로 바이너리를 빌드하고, SHA256SUMS에 minisign으로 서명해 이 저장소의 GitHub 릴리스에 올린다.
+#   설치 주소: https://github.com/<이 저장소>/releases/latest/download/<파일>
+#   올리는 파일: raitaru-agent-x86_64, raitaru-agent-aarch64, install.sh, uninstall.sh, SHA256SUMS, SHA256SUMS.minisig
+# 서명 공개 키는 scripts/install.sh의 MINISIGN_PUBKEY 한 곳에 둔다. 서명한 뒤 그 키로 다시 확인한다.
+#
+# 저장소 비밀값(값은 저장소에 넣지 않음):
+#   AGENT_SIGNING_KEY     minisign 비밀 키 파일 내용(암호 없음). 태그 릴리스는 이 값이 없으면 실패한다.
+#   OCI_RELEASES_PAR_URL  (선택) 이전 다운로드 주소(OCI Object Storage)의 쓰기 URL. 있으면 같은 파일을 거기에도 올린다.
+# 릴리스는 이 저장소의 GITHUB_TOKEN으로 만든다. 따로 토큰이 필요 없다.
+# 태그가 아닌 실행(workflow_dispatch)은 빌드와 Actions artifact까지만 하고 바깥으로는 올리지 않는다.
+name: release-agent
+
+on:
+  push:
+    tags: ["agent-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 릴리스 두 개가 겹치면 늦게 끝난 쪽이 latest를 덮어쓴다. 한 번에 하나만 돈다.
+concurrency:
+  group: release-agent
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.98.0"
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # GitHub 릴리스 만들기
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - run: cargo test --locked
+      # 링크 기준 glibc 2.28: 오래된 배포판에서도 돌게 한다
+      - run: cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28 -p raitaru-agent
+      - run: cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.28 -p raitaru-agent
+      - name: 산출물 모으기
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#agent-v}"
+          [ "$GITHUB_REF_TYPE" = tag ] || VERSION="dev-${GITHUB_SHA::7}"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          mkdir dist
+          cp target/x86_64-unknown-linux-gnu/release/raitaru-agent dist/raitaru-agent-x86_64
+          cp target/aarch64-unknown-linux-gnu/release/raitaru-agent dist/raitaru-agent-aarch64
+          cp scripts/install.sh scripts/uninstall.sh dist/
+          (cd dist && sha256sum raitaru-agent-* install.sh uninstall.sh > SHA256SUMS && cat SHA256SUMS)
+          # 서버가 설치 명령에서 install.sh를 이 해시로 확인한다(서버 설정 RAITARU_INSTALL_SH_SHA256)
+          INSTALL_SH_SHA256="$(sha256sum dist/install.sh | cut -d' ' -f1)"
+          echo "RAITARU_INSTALL_SH_SHA256=$INSTALL_SH_SHA256 (install.sh, $VERSION)" >> "$GITHUB_STEP_SUMMARY"
+      - name: 가장 새 태그인지 확인
+        run: |
+          set -euo pipefail
+          IS_LATEST=0
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            NEWEST=$(git ls-remote --tags --refs origin 'agent-v*' | awk '{sub("refs/tags/", "", $2); print $2}' | sort -V | tail -n 1)
+            [ "$NEWEST" = "$GITHUB_REF_NAME" ] && IS_LATEST=1
+            echo "가장 새 태그: ${NEWEST:-없음}, 이번: $GITHUB_REF_NAME"
+          fi
+          # 옛 태그를 다시 돌려도 latest를 옛 버전으로 되돌리지 않는다
+          echo "IS_LATEST=$IS_LATEST" >> "$GITHUB_ENV"
+      - name: SHA256SUMS 서명(minisign)
+        env:
+          SIGNING_KEY: ${{ secrets.AGENT_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY:-}" ]; then
+            [ "$GITHUB_REF_TYPE" != tag ] || { echo "AGENT_SIGNING_KEY 없음: 태그 릴리스는 서명 없이 올리지 않는다" >&2; exit 1; }
+            echo "AGENT_SIGNING_KEY 없음: 서명 건너뜀(태그가 아님)"; exit 0
+          fi
+          sudo apt-get install -y -qq minisign >/dev/null
+          install -m 600 /dev/null "$RUNNER_TEMP/minisign.key"
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/minisign.key"
+          minisign -S -s "$RUNNER_TEMP/minisign.key" -m dist/SHA256SUMS -t "raitaru-agent $VERSION"
+          rm -f "$RUNNER_TEMP/minisign.key"
+          PUBKEY="$(sed -n 's/^MINISIGN_PUBKEY="\(.*\)"$/\1/p' scripts/install.sh)"
+          [ -n "$PUBKEY" ] || { echo "install.sh에 MINISIGN_PUBKEY 없음" >&2; exit 1; }
+          minisign -V -P "$PUBKEY" -m dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raitaru-agent-${{ env.VERSION }}
+          path: dist/
+          retention-days: 30
+      - name: GitHub 릴리스 올리기(태그일 때만)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF_TYPE" = tag ] || { echo "태그가 아님: 릴리스 건너뜀"; exit 0; }
+          LATEST_FLAG=--latest=false
+          [ "$IS_LATEST" = 1 ] && LATEST_FLAG=--latest
+          # 같은 태그를 다시 돌리면 파일만 바꾼다
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag "$LATEST_FLAG" \
+              --title "raitaru-agent $VERSION" \
+              --notes "설치 명령은 Raitaru 웹 대시보드의 서버 등록에서 받습니다. 파일은 SHA256SUMS와 그 minisign 서명(SHA256SUMS.minisig)으로 확인합니다. 공개 키는 scripts/install.sh의 MINISIGN_PUBKEY입니다."
+          fi
+          [ "$IS_LATEST" = 1 ] || exit 0
+          # 기본 다운로드 주소가 이 릴리스를 가리키는지 확인한다
+          for _ in 1 2 3 4 5 6; do
+            if curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/SHA256SUMS" | cmp -s - dist/SHA256SUMS; then
+              ok=1; break
+            fi
+            sleep 10
+          done
+          [ "${ok:-0}" = 1 ] || { echo "releases/latest/download/SHA256SUMS가 이번 릴리스와 다르다" >&2; exit 1; }
+          echo "released: https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME"
+      - name: 이전 다운로드 주소(Object Storage)에도 올리기
+        env:
+          PAR: ${{ secrets.OCI_RELEASES_PAR_URL }}
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_REF_TYPE" = tag ] || { echo "태그가 아님: 건너뜀"; exit 0; }
+          [ -n "${PAR:-}" ] || { echo "OCI_RELEASES_PAR_URL 없음: 건너뜀"; exit 0; }
+          PREFIXES=("$VERSION")
+          if [ "$IS_LATEST" = 1 ]; then PREFIXES+=(latest); else echo "가장 새 태그가 아님: latest/ 건너뜀"; fi
+          for prefix in "${PREFIXES[@]}"; do
+            for f in dist/*; do
+              curl -fsS -X PUT --data-binary @"$f" "${PAR}${prefix}/$(basename "$f")"
+            done
+            echo "uploaded: $prefix/"
+          done
